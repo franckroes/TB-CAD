@@ -914,6 +914,55 @@ importers:
         specifier: 5.10.0
         version: 5.10.0
 
+  extensions/tbcad:
+    dependencies:
+      '@babel/runtime':
+        specifier: 7.29.7
+        version: 7.29.7
+      '@ohif/core':
+        specifier: workspace:*
+        version: link:../../platform/core
+      '@ohif/extension-cornerstone':
+        specifier: workspace:*
+        version: link:../cornerstone
+      '@ohif/extension-default':
+        specifier: workspace:*
+        version: link:../default
+      '@ohif/i18n':
+        specifier: workspace:*
+        version: link:../../platform/i18n
+      '@ohif/ui-next':
+        specifier: workspace:*
+        version: link:../../platform/ui-next
+      react:
+        specifier: 19.2.7
+        version: 19.2.7
+      react-dom:
+        specifier: 19.2.7
+        version: 19.2.7(react@19.2.7)
+      react-i18next:
+        specifier: 12.3.1
+        version: 12.3.1(i18next@19.9.2)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
+      react-router:
+        specifier: 6.30.3
+        version: 6.30.3(react@19.2.7)
+      react-router-dom:
+        specifier: 6.30.3
+        version: 6.30.3(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
+      zustand:
+        specifier: 5.0.8
+        version: 5.0.8(@types/react@19.2.17)(immer@9.0.21)(react@19.2.7)(use-sync-external-store@1.6.0(react@19.2.7))
+    devDependencies:
+      '@babel/core':
+        specifier: 7.29.7
+        version: 7.29.7(supports-color@8.1.1)
+      cross-env:
+        specifier: 7.0.3
+        version: 7.0.3
+      webpack-merge:
+        specifier: 5.10.0
+        version: 5.10.0
+
   extensions/test-extension:
     dependencies:
       '@babel/runtime':
@@ -1364,6 +1413,37 @@ importers:
       dotenv:
         specifier: 8.6.0
         version: 8.6.0
+      webpack-merge:
+        specifier: 5.10.0
+        version: 5.10.0
+
+  modes/tbcad:
+    dependencies:
+      '@babel/runtime':
+        specifier: 7.29.7
+        version: 7.29.7
+      '@ohif/core':
+        specifier: workspace:*
+        version: link:../../platform/core
+      '@ohif/extension-cornerstone':
+        specifier: workspace:*
+        version: link:../../extensions/cornerstone
+      '@ohif/extension-default':
+        specifier: workspace:*
+        version: link:../../extensions/default
+      '@ohif/extension-tbcad':
+        specifier: workspace:*
+        version: link:../../extensions/tbcad
+      i18next:
+        specifier: 19.9.2
+        version: 19.9.2
+    devDependencies:
+      '@babel/core':
+        specifier: 7.29.7
+        version: 7.29.7(supports-color@8.1.1)
+      cross-env:
+        specifier: 7.0.3
+        version: 7.0.3
       webpack-merge:
         specifier: 5.10.0
         version: 5.10.0
@@ -14067,6 +14147,24 @@ packages:
       immer:
         optional: true
       react:
+        optional: true
+
+  zustand@5.0.8:
+    resolution: {integrity: sha512-gyPKpIaxY9XcO2vSMrLbiER7QMAMGOQZVRdJ6Zi782jkbzZygq5GI9nG8g+sMgitRtndwaBSl7uiqC49o1SSiw==}
+    engines: {node: '>=12.20.0'}
+    peerDependencies:
+      '@types/react': 19.2.17
+      immer: '>=9.0.6'
+      react: 19.2.7
+      use-sync-external-store: '>=1.2.0'
+    peerDependenciesMeta:
+      '@types/react':
+        optional: true
+      immer:
+        optional: true
+      react:
+        optional: true
+      use-sync-external-store:
         optional: true
 
   zwitch@2.0.4:
@@ -28826,5 +28924,12 @@ snapshots:
       '@types/react': 19.2.17
       immer: 9.0.21
       react: 19.2.7
+
+  zustand@5.0.8(@types/react@19.2.17)(immer@9.0.21)(react@19.2.7)(use-sync-external-store@1.6.0(react@19.2.7)):
+    optionalDependencies:
+      '@types/react': 19.2.17
+      immer: 9.0.21
+      react: 19.2.7
+      use-sync-external-store: 1.6.0(react@19.2.7)
 
   zwitch@2.0.4: {}

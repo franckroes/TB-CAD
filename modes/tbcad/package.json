@@ -1,0 +1,42 @@
+{
+  "name": "@ohif/mode-tbcad",
+  "version": "3.14.0-beta.40",
+  "description": "TB-CAD clinical workflow mode for chest X-ray tuberculosis detection",
+  "author": "TB-CAD Contributors",
+  "license": "MIT",
+  "repository": "OHIF/Viewers",
+  "main": "dist/ohif-mode-tbcad.js",
+  "module": "src/index.ts",
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "dist/**",
+    "public/**",
+    "README.md"
+  ],
+  "scripts": {
+    "dev": "cross-env NODE_ENV=development rspack build --config .webpack/webpack.dev.js --watch",
+    "build": "cross-env NODE_ENV=production rspack build --config .webpack/webpack.prod.js",
+    "build:package": "pnpm run build",
+    "start": "pnpm run dev"
+  },
+  "peerDependencies": {
+    "@ohif/core": "workspace:*",
+    "@ohif/extension-cornerstone": "workspace:*",
+    "@ohif/extension-default": "workspace:*",
+    "@ohif/extension-tbcad": "workspace:*"
+  },
+  "dependencies": {
+    "@babel/runtime": "7.29.7",
+    "i18next": "19.9.2"
+  },
+  "devDependencies": {
+    "@babel/core": "7.29.7",
+    "cross-env": "7.0.3",
+    "webpack-merge": "5.10.0"
+  },
+  "keywords": [
+    "ohif-mode"
+  ]
+}
