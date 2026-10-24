@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useEffect } from 'react';
+import { EVENTS, getEnabledElement } from '@cornerstonejs/core';
 import { useTBCADStore } from './stores/store';
 import {
   Button,
@@ -58,69 +59,315 @@ const DISCREPANCY_OPTIONS = [
   { value: 'otro', label: 'Otra discrepancia' },
 ] as const;
 
+
 // ---------------------------------------------------------------------------
-// Opciones CIE-10 para el select de diagnóstico
+// Hotspots del mapa de calor — coordenadas en fracción de la imagen DICOM
+// [fx, fy] = fracción de ancho/alto de la imagen (0-1)
+// [rx, ry] = radio de la elipse también como fracción de las dimensiones
 // ---------------------------------------------------------------------------
-const CIE10_OPTIONS = [
-  { value: 'A16.2', label: 'A16.2 · Tuberculosis pulmonar' },
-  { value: 'R91', label: 'R91 · Hallazgo anormal en imagen de pulmón' },
-  { value: 'Z11.1', label: 'Z11.1 · Pesquisa de tuberculosis' },
+const HEATMAP_HOTSPOTS = [
+  { fx: 0.38, fy: 0.28, rx: 0.20, ry: 0.14, r: 255, g: 30,  b: 0,   a: 0.90 },
+  { fx: 0.63, fy: 0.22, rx: 0.13, ry: 0.09, r: 255, g: 80,  b: 0,   a: 0.70 },
+  { fx: 0.41, fy: 0.40, rx: 0.08, ry: 0.06, r: 255, g: 200, b: 0,   a: 0.45 },
 ] as const;
+
+const HEATMAP_ID = 'tbcad-heatmap-overlay';
+
+// ---------------------------------------------------------------------------
+// Dibuja los hotspots en el canvas overlay usando las coordenadas actuales
+// del viewport de Cornerstone (pan + zoom sincronizado)
+// ---------------------------------------------------------------------------
+function drawHeatmap(canvas: HTMLCanvasElement, element: HTMLElement, opacity: number) {
+  const enabled = getEnabledElement(element);
+  if (!enabled?.viewport) return;
+
+  const { viewport } = enabled;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  // Tamaño del canvas = tamaño CSS del elemento (sin escalar por dpr para overlay)
+  canvas.width  = element.clientWidth;
+  canvas.height = element.clientHeight;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Dimensiones de la imagen para convertir fracciones → índices
+  const imageData = (viewport as any).getImageData?.();
+  if (!imageData?.imageData) return;
+  const dims = imageData.imageData.getDimensions() as [number, number, number];
+  const [imgW, imgH] = dims;
+
+  // Escala de un píxel de imagen en coordenadas de canvas (para los radios)
+  const worldOrigin = [0, 0, 0] as [number, number, number];
+  const worldOneX   = [0, 0, 0] as [number, number, number];
+  imageData.imageData.indexToWorld([0, 0, 0], worldOrigin);
+  imageData.imageData.indexToWorld([1, 0, 0], worldOneX);
+  const c0 = viewport.worldToCanvas(worldOrigin);
+  const c1 = viewport.worldToCanvas(worldOneX);
+  const pxPerImgPx = Math.sqrt((c1[0] - c0[0]) ** 2 + (c1[1] - c0[1]) ** 2);
+
+  ctx.globalAlpha = opacity / 100;
+  ctx.globalCompositeOperation = 'screen';
+
+  for (const spot of HEATMAP_HOTSPOTS) {
+    // Centro del hotspot en coordenadas de canvas
+    const worldCenter = [0, 0, 0] as [number, number, number];
+    imageData.imageData.indexToWorld([spot.fx * imgW, spot.fy * imgH, 0], worldCenter);
+    const [cx, cy] = viewport.worldToCanvas(worldCenter);
+
+    // Radio en píxeles de canvas
+    const radiusX = spot.rx * imgW * pxPerImgPx;
+    const radiusY = spot.ry * imgH * pxPerImgPx;
+
+    // Gradiente radial elíptico (escalamos con save/restore + scale)
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(1, radiusY / radiusX);
+
+    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, radiusX);
+    grad.addColorStop(0,    `rgba(${spot.r},${spot.g},${spot.b},${spot.a})`);
+    grad.addColorStop(0.45, `rgba(${spot.r},${Math.min(spot.g + 90, 255)},${spot.b},${spot.a * 0.6})`);
+    grad.addColorStop(1,    'rgba(0,0,0,0)');
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, radiusX, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Componente: canvas overlay de mapa de calor sincronizado con Cornerstone
+// ---------------------------------------------------------------------------
+const HardcodedHeatmap = ({ heat, opacity }: { heat: boolean; opacity: number }) => {
+
+  // Efecto 1: montar/desmontar el canvas y suscribirse a IMAGE_RENDERED
+  useEffect(() => {
+    if (!heat) {
+      document.getElementById(HEATMAP_ID)?.remove();
+      return;
+    }
+
+    let canvas: HTMLCanvasElement | null = null;
+    let element: HTMLElement | null = null;
+
+    const mount = () => {
+      element = document.querySelector('.cornerstone-viewport-element') as HTMLElement | null;
+      if (!element) return false;
+
+      canvas = document.getElementById(HEATMAP_ID) as HTMLCanvasElement | null;
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        canvas.id = HEATMAP_ID;
+        Object.assign(canvas.style, {
+          position: 'absolute',
+          inset: '0',
+          width: '100%',
+          height: '100%',
+          pointerEvents: 'none',
+          zIndex: '9999',
+        });
+        element.appendChild(canvas);
+      }
+
+      // Dibujamos inmediatamente con el estado actual
+      drawHeatmap(canvas, element, opacity);
+
+      // Nos suscribimos a cada re-render del viewport para redibujar
+      const onRender = (evt: Event) => {
+        const detail = (evt as CustomEvent).detail;
+        const el: HTMLElement = detail?.element ?? element;
+        if (canvas) drawHeatmap(canvas, el, opacity);
+      };
+      element.addEventListener(EVENTS.IMAGE_RENDERED, onRender);
+
+      // Guardamos referencia para cleanup
+      (canvas as any).__tbcadCleanup = () => {
+        element?.removeEventListener(EVENTS.IMAGE_RENDERED, onRender);
+      };
+      return true;
+    };
+
+    // Reintento si el viewport aún no está montado
+    let tries = 0;
+    const tryMount = () => {
+      if (!mount() && tries < 20) {
+        tries++;
+        setTimeout(tryMount, 300);
+      }
+    };
+    tryMount();
+
+    return () => {
+      const c = document.getElementById(HEATMAP_ID) as any;
+      c?.__tbcadCleanup?.();
+      c?.remove();
+    };
+  }, [heat]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Efecto 2: redibujar cuando cambia la opacidad sin recrear el canvas
+  useEffect(() => {
+    const canvas = document.getElementById(HEATMAP_ID) as HTMLCanvasElement | null;
+    const element = document.querySelector('.cornerstone-viewport-element') as HTMLElement | null;
+    if (canvas && element) drawHeatmap(canvas, element, opacity);
+  }, [opacity]);
+
+  return null;
+};
+
+// ---------------------------------------------------------------------------
+// Leyenda del Mapa de Calor — overlay en esquina inferior-izquierda del viewport
+// ---------------------------------------------------------------------------
+const LEGEND_ID = 'tbcad-heatmap-legend';
+
+const HeatmapLegend = ({ heat }: { heat: boolean }) => {
+  useEffect(() => {
+    const getOrCreate = (): HTMLDivElement | null => {
+      const el = document.querySelector('.cornerstone-viewport-element') as HTMLElement | null;
+      if (!el) return null;
+
+      let legend = document.getElementById(LEGEND_ID) as HTMLDivElement | null;
+      if (!legend) {
+        legend = document.createElement('div');
+        legend.id = LEGEND_ID;
+
+        // Contenedor principal de la leyenda
+        Object.assign(legend.style, {
+          position: 'absolute',
+          bottom: '16px',
+          left: '16px',
+          zIndex: '10000',
+          pointerEvents: 'none',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+          background: 'rgba(0,0,0,0.55)',
+          backdropFilter: 'blur(4px)',
+          borderRadius: '8px',
+          padding: '10px 14px',
+          minWidth: '130px',
+        });
+
+        // Título
+        const title = document.createElement('span');
+        title.textContent = 'Mapa de calor';
+        Object.assign(title.style, {
+          color: '#ffffff',
+          fontSize: '12px',
+          fontWeight: '600',
+          letterSpacing: '0.02em',
+          marginBottom: '4px',
+        });
+        legend.appendChild(title);
+
+        // Fila con barra + etiquetas
+        const row = document.createElement('div');
+        Object.assign(row.style, {
+          display: 'flex',
+          alignItems: 'stretch',
+          gap: '8px',
+        });
+
+        // Barra de gradiente vertical (rojo → amarillo → azul)
+        const bar = document.createElement('div');
+        Object.assign(bar.style, {
+          width: '14px',
+          minHeight: '64px',
+          borderRadius: '4px',
+          flexShrink: '0',
+          background: 'linear-gradient(to bottom, #ff1e1e 0%, #ff8800 25%, #ffff00 50%, #00ccff 75%, #2244ff 100%)',
+        });
+
+        // Columna de etiquetas
+        const labels = document.createElement('div');
+        Object.assign(labels.style, {
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          flex: '1',
+        });
+
+        const topLabel = document.createElement('span');
+        topLabel.textContent = 'Alta sospecha';
+        Object.assign(topLabel.style, {
+          color: '#ffffff',
+          fontSize: '11px',
+          lineHeight: '1.3',
+        });
+
+        const botLabel = document.createElement('span');
+        botLabel.textContent = 'Baja sospecha';
+        Object.assign(botLabel.style, {
+          color: '#ffffff',
+          fontSize: '11px',
+          lineHeight: '1.3',
+        });
+
+        labels.appendChild(topLabel);
+        labels.appendChild(botLabel);
+        row.appendChild(bar);
+        row.appendChild(labels);
+        legend.appendChild(row);
+        el.appendChild(legend);
+      }
+      return legend;
+    };
+
+    if (heat) {
+      let tries = 0;
+      const tryMount = () => {
+        const lg = getOrCreate();
+        if (!lg && tries < 20) {
+          tries++;
+          setTimeout(tryMount, 300);
+        }
+      };
+      tryMount();
+    } else {
+      const lg = document.getElementById(LEGEND_ID);
+      lg?.remove();
+    }
+
+    return () => {
+      const lg = document.getElementById(LEGEND_ID);
+      lg?.remove();
+    };
+  }, [heat]);
+
+  return null;
+};
 
 // ---------------------------------------------------------------------------
 // Panel principal — componente raíz de la extensión TB-CAD
 // ---------------------------------------------------------------------------
 export default function TBCADPanel() {
   const {
+    scenario,
     phase,
     tab,
     elapsed,
     dacScore,
     dacThreshold,
-    zones,
     heat,
-    zonesVisible,
-    highlightedZone,
     opacity,
-    draftVisible,
-    rejected,
-    manual,
     reviewed,
-    edited,
     report,
-    cieCode,
-    nets,
-    sigtb,
-    isSigned,
-    isSigning,
-    signModalOpen,
+    isSaved,
+    isSaving,
+    savedTimestamp,
     discrepancyModalOpen,
     showJson,
-    pin,
     discrepancy,
     activeModel,
     doctor,
-    signedTimestamp,
     setTab,
     startAnalysis,
     cancelAnalysis,
     toggleHeatmap,
-    toggleZones,
-    setHighlightedZone,
     setOpacity,
-    showDraft,
-    rejectDraft,
-    restoreDraft,
-    setManualReport,
     updateReportField,
-    setCieCode,
-    setNets,
-    setSigtb,
     setReviewed,
-    openSignModal,
-    closeSignModal,
-    setPin,
-    confirmSign,
+    saveEvaluation,
     openDiscrepancyModal,
     closeDiscrepancyModal,
     setDiscrepancyType,
@@ -128,6 +375,7 @@ export default function TBCADPanel() {
     setDiscrepancyCapture,
     submitDiscrepancy,
     toggleShowJson,
+    toggleScenario,
   } = useTBCADStore();
 
   const isAbnormal = dacScore >= dacThreshold;
@@ -145,7 +393,7 @@ export default function TBCADPanel() {
         issued: new Date().toISOString(),
         performer: [{ reference: `Practitioner/CMP-${doctor.cmp}`, display: doctor.name }],
         conclusion: report.imp,
-        conclusionCode: [{ coding: [{ system: 'http://hl7.org/fhir/sid/icd-10', code: cieCode }] }],
+
         extension: [{ url: 'urn:tbcad:ai-evaluation', valueString: `TB-CAD v${activeModel} · DAC ${dacScore} (${isAbnormal ? 'Anormal' : 'Normal'})` }],
       },
       null,
@@ -154,6 +402,8 @@ export default function TBCADPanel() {
 
   return (
     <div className="flex h-full w-full flex-col bg-background text-foreground select-none">
+      <HardcodedHeatmap heat={heat} opacity={opacity} />
+      <HeatmapLegend heat={heat} />
 
       {/* ── Header ── */}
       <div className="flex items-center justify-between border-b border-border px-3 py-2.5 bg-muted/20">
@@ -162,7 +412,7 @@ export default function TBCADPanel() {
           <span className="text-xs text-muted-foreground">v{activeModel}</span>
         </div>
         <Badge variant={isAbnormal && phase === 'done' ? 'destructive' : 'secondary'}>
-          {phase === 'done' ? (isAbnormal ? 'Presuntivo TB' : 'Normal') : 'Tórax PA'}
+          {phase === 'done' ? (isAbnormal ? 'Anormal' : 'Normal') : 'Tórax PA'}
         </Badge>
       </div>
 
@@ -170,14 +420,12 @@ export default function TBCADPanel() {
       {phase !== 'idle' && phase !== 'running' && (
         <div className="border-b border-border px-3 pt-2 bg-muted/10">
           <Tabs value={tab} onValueChange={val => setTab(val as any)} className="w-full">
-            <TabsList className="grid w-full grid-cols-3">
-              <TabsTrigger value="res">Resultados</TabsTrigger>
-              <TabsTrigger value="inf">Informe</TabsTrigger>
+            <TabsList className="grid w-full grid-cols-2">
+              <TabsTrigger value="res">Evaluación</TabsTrigger>
               <TabsTrigger value="det">Detalles</TabsTrigger>
             </TabsList>
             {/* TabsContent vacíos — el contenido se renderiza abajo según tab+phase */}
             <TabsContent value="res" />
-            <TabsContent value="inf" />
             <TabsContent value="det" />
           </Tabs>
         </div>
@@ -193,7 +441,7 @@ export default function TBCADPanel() {
               <PanelSection.Header>Verificación del Estudio</PanelSection.Header>
               <PanelSection.Content>
                 <div className="space-y-2 p-2 text-xs">
-                  {['Archivo DICOM íntegro', 'Modalidad CR/DX (Tórax PA)', 'Matriz de píxeles adecuada'].map(msg => (
+                  {['Paciente en población objetivo (≥15 años)', 'Radiografía de tórax frontal AP/PA', 'Imagen compatible con TB-CAD'].map(msg => (
                     <div key={msg} className="flex items-center gap-2 text-primary">
                       <Icons.StatusSuccess className="h-4 w-4" />
                       <span>{msg}</span>
@@ -216,7 +464,7 @@ export default function TBCADPanel() {
                   </Button>
                   <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                     <Icons.Info className="h-3.5 w-3.5" />
-                    <span>Inferencia local sin conexión externa (&lt; 9 s).</span>
+                    <span>Procesamiento local sin dependencia de servicios externos de IA.</span>
                   </div>
                 </div>
               </PanelSection.Content>
@@ -278,7 +526,9 @@ export default function TBCADPanel() {
         {/* ════ PHASE: DONE → TAB RESULTADOS ════ */}
         {phase === 'done' && tab === 'res' && (
           <div className="space-y-3 py-1">
-            {/* Puntuación DAC */}
+            {!isSaved ? (
+              <>
+                {/* Puntuación DAC */}
             <PanelSection defaultOpen={true}>
               <PanelSection.Header>Puntuación DAC</PanelSection.Header>
               <PanelSection.Content>
@@ -303,139 +553,82 @@ export default function TBCADPanel() {
                     <span>100 (Anormal)</span>
                   </div>
 
-                  {isAbnormal && (
+                  {/* Banner de resultado — varía según escenario */}
+                  {isAbnormal ? (
                     <div className="rounded border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive">
-                      <div className="font-semibold mb-0.5">Sospecha de Tuberculosis</div>
+                      <div className="font-semibold mb-0.5">Resultado de tamizaje anormal</div>
                       <p className="text-[11px] leading-tight">
-                        Puntuación sugerente de patología activa. Se recomienda confirmación bacteriológica.
+                        La puntuación CAD supera el umbral configurado. Se recomienda continuar la evaluación diagnóstica según el protocolo correspondiente.
                       </p>
                     </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {/* Banner verde — resultado negativo */}
+                      <div className="rounded border border-primary/30 bg-primary/10 p-2 text-xs text-primary">
+                        <div className="font-semibold mb-0.5 flex items-center gap-1">
+                          <Icons.StatusSuccess className="h-3.5 w-3.5" />
+                          Resultado de tamizaje normal
+                        </div>
+                        <p className="text-[11px] leading-tight text-primary/80">
+                          La puntuación CAD se encuentra por debajo del umbral. No se identifican patrones radiológicos sugestivos de TB activa.
+                        </p>
+                      </div>
+
+                      {/* Recomendaciones de seguimiento */}
+                      <div className="rounded border border-border bg-muted/20 p-2 text-xs space-y-1">
+                        <div className="font-medium text-foreground text-[11px]">Recomendaciones de seguimiento</div>
+                        {[
+                          'Continuar con seguimiento clínico rutinario.',
+                          'Reevaluar si el paciente desarrolla síntomas.',
+                          'Documentar resultado en el expediente clínico.',
+                        ].map(rec => (
+                          <div key={rec} className="flex items-start gap-1.5 text-muted-foreground">
+                            <span className="mt-0.5 text-primary">›</span>
+                            <span className="text-[11px] leading-tight">{rec}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   )}
-                </div>
-              </PanelSection.Content>
-            </PanelSection>
 
-            {/* Zonas determinantes */}
-            <PanelSection defaultOpen={true}>
-              <PanelSection.Header>Zonas Determinantes</PanelSection.Header>
-              <PanelSection.Content>
-                <div className="p-2 space-y-1.5">
-                  {zones.map((zone, idx) => (
-                    <Button
-                      key={idx}
-                      variant="ghost"
-                      onClick={() => setHighlightedZone(idx)}
-                      className={`w-full h-auto flex-col items-start rounded p-2 text-xs border transition-colors ${
-                        highlightedZone === idx
-                          ? 'border-primary bg-primary/10'
-                          : 'border-border/50'
-                      }`}
-                    >
-                      <div className="flex w-full items-center justify-between mb-1">
-                        <span className="font-medium text-foreground">{idx + 1}. {zone.name}</span>
-                        <span className="font-semibold text-primary">{zone.value}%</span>
-                      </div>
-                      <div className="h-1 w-full rounded-full bg-muted overflow-hidden">
-                        <div className="h-full bg-primary" style={{ width: `${zone.value}%` }} />
-                      </div>
-                      <div className="text-[10px] text-muted-foreground mt-1">{zone.desc}</div>
-                    </Button>
-                  ))}
-                </div>
-              </PanelSection.Content>
-            </PanelSection>
-
-            {/* Controles visuales */}
-            <PanelSection defaultOpen={true}>
-              <PanelSection.Header>Controles Visuales</PanelSection.Header>
-              <PanelSection.Content>
-                <div className="p-2 space-y-3 text-xs">
-                  <div className="flex items-center justify-between">
-                    <Label>Mostrar mapa de calor</Label>
-                    <Switch checked={heat} onCheckedChange={toggleHeatmap} />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <Label>Mostrar zonas numeradas</Label>
-                    <Switch checked={zonesVisible} onCheckedChange={toggleZones} />
-                  </div>
-                  <div className="space-y-1.5 pt-1">
-                    <div className="flex justify-between text-[11px] text-muted-foreground">
-                      <Label>Opacidad</Label>
-                      <span>{opacity}%</span>
+                  {/* Controles visuales integrados */}
+                  <div className="pt-2 mt-2 border-t border-border/50 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <Label>Mostrar mapa de calor</Label>
+                      <Switch checked={heat} onCheckedChange={toggleHeatmap} />
                     </div>
-                    <Slider
-                      value={[opacity]}
-                      onValueChange={vals => setOpacity(vals[0])}
-                      min={10}
-                      max={100}
-                      disabled={!heat}
-                    />
-                  </div>
-                </div>
-              </PanelSection.Content>
-            </PanelSection>
 
-            <div className="flex gap-2 pt-1">
-              <Button variant="outline" size="sm" className="flex-1" onClick={openDiscrepancyModal}>
-                Reportar discrepancia
-              </Button>
-              <Button variant="default" size="sm" className="flex-1" onClick={() => setTab('inf')}>
-                Revisar borrador
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {/* ════ PHASE: DONE → TAB INFORME ════ */}
-        {phase === 'done' && tab === 'inf' && (
-          <div className="space-y-3 py-1">
-            {/* Borrador oculto inicialmente (evita sesgo cognitivo) */}
-            {!draftVisible && !isSigned && !rejected && (
-              <PanelSection defaultOpen={true}>
-                <PanelSection.Header>Lectura Clínica Inicial</PanelSection.Header>
-                <PanelSection.Content>
-                  <div className="p-3 text-center space-y-2 text-xs">
-                    <p className="text-muted-foreground leading-relaxed">
-                      El borrador permanece oculto para evitar sesgo en la lectura independiente.
-                    </p>
-                    <Button variant="default" size="sm" onClick={showDraft}>
-                      Mostrar borrador de IA
-                    </Button>
-                  </div>
-                </PanelSection.Content>
-              </PanelSection>
-            )}
-
-            {/* Borrador rechazado */}
-            {rejected && (
-              <PanelSection defaultOpen={true}>
-                <PanelSection.Header>Borrador Rechazado</PanelSection.Header>
-                <PanelSection.Content>
-                  <div className="p-3 text-center space-y-2 text-xs">
-                    <p className="text-muted-foreground">El rechazo ha sido registrado en la auditoría del sistema.</p>
-                    <div className="flex gap-2 justify-center">
-                      <Button variant="outline" size="sm" onClick={restoreDraft}>Restaurar</Button>
-                      <Button variant="default" size="sm" onClick={setManualReport}>Redactar manual</Button>
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex justify-between text-[11px] text-muted-foreground">
+                        <Label>Opacidad</Label>
+                        <span>{opacity}%</span>
+                      </div>
+                      <Slider
+                        value={[opacity]}
+                        onValueChange={vals => setOpacity(Number(vals[0]))}
+                        onValueCommit={vals => setOpacity(Number(vals[0]))}
+                        min={10}
+                        max={100}
+                        step={1}
+                        disabled={!heat}
+                        className="cursor-pointer py-2"
+                      />
                     </div>
                   </div>
-                </PanelSection.Content>
-              </PanelSection>
-            )}
+                </div>
+              </PanelSection.Content>
+            </PanelSection>
 
-            {/* Editor del informe */}
-            {draftVisible && !isSigned && (
-              <div className="space-y-3">
+
+
+            {/* Informe radiológico */}
+              <div className="space-y-3 pt-2 border-t border-border/50">
                 <PanelSection defaultOpen={true}>
-                  <PanelSection.Header>Contenido del Informe</PanelSection.Header>
+                  <PanelSection.Header>Informe Radiográfico</PanelSection.Header>
                   <PanelSection.Content>
                     <div className="p-2 space-y-2.5 text-xs">
-                      <div className="flex items-center justify-between">
-                        <Badge variant="outline">{manual ? 'Manual' : 'Asistido por IA'}</Badge>
-                        {edited && <Badge variant="secondary">Modificado</Badge>}
-                      </div>
-
                       <div className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground">Técnica</Label>
+                        <Label className="text-[11px] text-muted-foreground">Estudio y Técnica</Label>
                         <textarea
                           rows={2}
                           value={report.tec}
@@ -450,139 +643,137 @@ export default function TBCADPanel() {
                           value={report.hall}
                           onChange={e => updateReportField('hall', e.target.value)}
                           className={textareaClass}
+                          placeholder="Ingrese los hallazgos radiológicos..."
                         />
                       </div>
                       <div className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground">Impresión Diagnóstica</Label>
+                        <Label className="text-[11px] text-muted-foreground">Conclusión</Label>
                         <textarea
                           rows={3}
                           value={report.imp}
                           onChange={e => updateReportField('imp', e.target.value)}
                           className={textareaClass}
+                          placeholder="Ingrese la impresión diagnóstica o conclusión..."
                         />
                       </div>
                     </div>
                   </PanelSection.Content>
                 </PanelSection>
 
-                <PanelSection defaultOpen={true}>
-                  <PanelSection.Header>Codificación y Procedimientos</PanelSection.Header>
-                  <PanelSection.Content>
-                    <div className="p-2 space-y-2 text-xs">
-                      <div className="flex justify-between text-muted-foreground">
-                        <span>CPMS</span>
-                        <span className="font-mono text-foreground">71010 (Radiografía de tórax)</span>
-                      </div>
+                {/* Acciones finales (Fuera de subviñeta) */}
+                <div className="px-1 space-y-3 pt-2 text-xs">
 
-                      <div className="space-y-1">
-                        <Label className="text-muted-foreground">Diagnóstico sugerido (CIE-10)</Label>
-                        <Select value={cieCode} onValueChange={setCieCode}>
-                          <SelectTrigger className="h-8 text-xs">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {CIE10_OPTIONS.map(opt => (
-                              <SelectItem key={opt.value} value={opt.value} className="text-xs">
-                                {opt.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
+                  <div className="rounded border border-border bg-muted/20 p-2.5">
+                    <label className="flex items-start gap-2 text-xs cursor-pointer">
+                      <Checkbox
+                        checked={reviewed}
+                        onCheckedChange={checked => setReviewed(!!checked)}
+                        className="mt-0.5"
+                      />
+                      <span className="text-muted-foreground leading-tight">
+                        Confirmo la revisión del estudio y valido el informe bajo criterio médico.
+                      </span>
+                    </label>
+                  </div>
 
-                      <div className="space-y-1.5 pt-1">
-                        <label className="flex items-center gap-2 cursor-pointer">
-                          <Checkbox checked={nets} onCheckedChange={checked => setNets(!!checked)} />
-                          <span>Solicitud bacteriológica (NETLAB)</span>
-                        </label>
-                        <label className="flex items-center gap-2 cursor-pointer">
-                          <Checkbox checked={sigtb} onCheckedChange={checked => setSigtb(!!checked)} />
-                          <span>Precargar puntuación DAC en SIGTB</span>
-                        </label>
-                      </div>
-                    </div>
-                  </PanelSection.Content>
-                </PanelSection>
-
-                <div className="rounded border border-border bg-muted/20 p-2.5">
-                  <label className="flex items-start gap-2 text-xs cursor-pointer">
-                    <Checkbox
-                      checked={reviewed}
-                      onCheckedChange={checked => setReviewed(!!checked)}
-                      className="mt-0.5"
-                    />
-                    <span className="text-muted-foreground leading-tight">
-                      Confirmo la revisión del estudio y valido el informe bajo criterio médico.
-                    </span>
-                  </label>
+                  <div className="flex gap-2 pb-1">
+                    <Button
+                      variant={isAbnormal ? 'default' : 'outline'}
+                      size="sm"
+                      className="flex-1"
+                      disabled={!reviewed || isSaving}
+                      onClick={saveEvaluation}
+                    >
+                      {isSaving
+                        ? 'Guardando...'
+                        : isAbnormal
+                        ? 'Guardar Evaluación'
+                        : 'Archivar como Normal'}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+              </>
+            ) : (
+              <div className="flex flex-col items-center justify-center p-6 text-center space-y-4 h-full mt-8">
+                <div className={`h-12 w-12 rounded-full flex items-center justify-center ${isAbnormal ? 'bg-destructive/10' : 'bg-primary/10'}`}>
+                  <Icons.StatusSuccess className={`h-6 w-6 ${isAbnormal ? 'text-destructive' : 'text-primary'}`} />
+                </div>
+                <div>
+                  <h3 className="font-semibold text-lg text-foreground">
+                    {isAbnormal ? 'Evaluación enviada' : 'Estudio archivado'}
+                  </h3>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    {isAbnormal
+                      ? 'El informe fue recibido correctamente por SIH SALUS.'
+                      : 'El resultado normal fue registrado en el expediente clínico.'}
+                  </p>
                 </div>
 
-                <div className="flex gap-2">
-                  <Button variant="outline" size="sm" onClick={rejectDraft}>Rechazar</Button>
-                  <Button
-                    variant="default"
-                    size="sm"
-                    className="flex-1"
-                    disabled={!reviewed}
-                    onClick={openSignModal}
-                  >
-                    Firmar informe
+                
+                <div className="text-xs text-muted-foreground bg-muted/30 p-3 rounded w-full border border-border/50 text-left space-y-0.5">
+                  <div className="font-medium text-foreground text-[11px] mb-2 uppercase tracking-wider">Estado: recepción confirmada</div>
+                  <div><strong>Usuario:</strong> {doctor.name} (CMP {doctor.cmp})</div>
+                  <div><strong>Fecha/hora:</strong> {savedTimestamp}</div>
+                </div>
+
+                <div className="w-full pt-4">
+                  <Button variant="outline" size="sm" className="w-full" onClick={toggleShowJson}>
+                    {showJson ? 'Ocultar' : 'Ver datos estructurados (FHIR)'}
                   </Button>
+                  {showJson && (
+                    <pre className="mt-2 p-2 text-left rounded border border-border bg-muted/40 text-[10px] font-mono overflow-x-auto max-h-48 text-muted-foreground">
+                      {getFhirJson()}
+                    </pre>
+                  )}
                 </div>
               </div>
             )}
-
-            {/* Informe firmado */}
-            {isSigned && (
-              <PanelSection defaultOpen={true}>
-                <PanelSection.Header>Informe Validado</PanelSection.Header>
-                <PanelSection.Content>
-                  <div className="p-3 space-y-2 text-xs">
-                    <div className="flex items-center gap-2 text-primary font-medium">
-                      <Icons.StatusSuccess className="h-4 w-4" />
-                      <span>Firmado digitalmente con DNIe</span>
-                    </div>
-                    <div className="text-muted-foreground">{doctor.name} · CMP {doctor.cmp}</div>
-                    <div className="text-[11px] text-muted-foreground">{signedTimestamp}</div>
-
-                    <div className="pt-2">
-                      <Button variant="outline" size="sm" className="w-full" onClick={toggleShowJson}>
-                        {showJson ? 'Ocultar' : 'Ver'} DiagnosticReport FHIR
-                      </Button>
-                      {showJson && (
-                        <pre className="mt-2 p-2 rounded border border-border bg-muted/40 text-[10px] font-mono overflow-x-auto max-h-48 text-muted-foreground">
-                          {getFhirJson()}
-                        </pre>
-                      )}
-                    </div>
-                  </div>
-                </PanelSection.Content>
-              </PanelSection>
-            )}
           </div>
         )}
-
         {/* ════ PHASE: DONE → TAB DETALLES ════ */}
         {phase === 'done' && tab === 'det' && (
-          <div className="space-y-3 py-1">
-            <PanelSection defaultOpen={true}>
-              <PanelSection.Header>Modelo y Parámetros</PanelSection.Header>
-              <PanelSection.Content>
-                <div className="p-2 space-y-2 text-xs text-muted-foreground">
-                  {[
-                    ['Versión', `v${activeModel}`],
-                    ['Hash SHA-256', 'a91f…7c2e'],
-                    ['Tiempo de inferencia', `${elapsed.toFixed(1)} s`],
-                    ['Población validada', '> 15 años · PA'],
-                  ].map(([label, value]) => (
-                    <div key={label} className="flex justify-between">
-                      <span>{label}</span>
-                      <span className="text-foreground">{value}</span>
-                    </div>
-                  ))}
+          <div className="space-y-4 px-1 py-2">
+            <div>
+              <Label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">Transparencia y Trazabilidad</Label>
+              <div className="mt-2 p-2 space-y-2 text-xs text-muted-foreground rounded border border-border/50 bg-muted/10">
+                {[
+                  ['Modelo', 'TB-CAD-CXR'],
+                  ['Versión', `v${activeModel}`],
+                  ['Modalidad', 'CXR AP/PA'],
+                  ['Población objetivo', '≥ 15 años'],
+                  ['Fecha de inferencia', new Date().toLocaleDateString('es-PE')],
+                  ['Tiempo de procesamiento', `${elapsed.toFixed(1)} s`],
+                  ['Puntuación CAD', `${dacScore}/100`],
+                ].map(([label, value]) => (
+                  <div key={label} className="flex justify-between border-b border-border/40 pb-1 last:border-0 last:pb-0">
+                    <span>{label}</span>
+                    <span className="text-foreground font-medium">{value}</span>
+                  </div>
+                ))}
+
+                <div className="mt-3 rounded border border-border bg-muted/30 p-2">
+                  <div className="flex items-start gap-1.5">
+                    <Icons.Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <p className="text-[11px] leading-tight text-foreground">
+                      <strong>Advertencia:</strong> Este resultado constituye apoyo al tamizaje y no reemplaza la evaluación profesional (D.S. 115-2025-PCM).
+                    </p>
+                  </div>
                 </div>
-              </PanelSection.Content>
-            </PanelSection>
+              </div>
+            </div>
+
+            <div className="border-t border-border/50 pt-3">
+              <Label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">Reporte de discrepancias</Label>
+              <div className="mt-2 text-xs text-muted-foreground space-y-2">
+                <p className="leading-tight px-1">
+                  Ayúdanos a mejorar el modelo reportando falsos positivos, falsos negativos o fallos de mapa de calor.
+                </p>
+                <Button variant="outline" size="sm" className="w-full" onClick={openDiscrepancyModal}>
+                  Reportar discrepancia
+                </Button>
+              </div>
+            </div>
           </div>
         )}
       </ScrollArea>
@@ -590,55 +781,18 @@ export default function TBCADPanel() {
       {/* ── Footer disclaimer (RNF-13) ── */}
       <div className="border-t border-border px-3 py-2 bg-muted/20 text-[11px] text-muted-foreground flex items-center gap-1.5">
         <Icons.Info className="h-3.5 w-3.5 shrink-0" />
-        <span className="leading-tight">Borrador de apoyo asistido por IA. Requiere validación médica independiente.</span>
+        <span className="leading-tight flex-1">Borrador de apoyo asistido por IA. Requiere validación médica independiente.</span>
+        {/* [PROTOTIPO] Toggle oculto — clic para alternar escenario Normal / Anormal */}
+        <button
+          onClick={toggleScenario}
+          title={`[Prototipo] Escenario: ${scenario}`}
+          className={
+            'shrink-0 w-3 h-3 rounded-full opacity-20 hover:opacity-60 transition-opacity cursor-pointer border-0 outline-none ' +
+            (scenario === 'normal' ? 'bg-primary' : 'bg-amber-500')
+          }
+        />
       </div>
 
-      {/* ════ DIALOG: FIRMA DIGITAL DNIe ════ */}
-      <Dialog open={signModalOpen} onOpenChange={open => !open && closeSignModal()}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>Firma Digital del Informe</DialogTitle>
-            <DialogDescription>
-              Valida el informe diagnóstico mediante certificado digital de DNIe.
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-3 py-2 text-xs">
-            <div className="rounded border border-border p-2.5 space-y-1.5 bg-muted/20">
-              {['Lector de DNIe detectado', 'Certificado vigente'].map(msg => (
-                <div key={msg} className="flex items-center gap-2 text-primary">
-                  <Icons.StatusSuccess className="h-4 w-4" />
-                  <span>{msg}</span>
-                </div>
-              ))}
-            </div>
-
-            <div className="space-y-1">
-              <Label className="text-muted-foreground">PIN del DNIe (4-8 dígitos)</Label>
-              <Input
-                type="password"
-                maxLength={8}
-                value={pin}
-                onChange={e => setPin(e.target.value)}
-                placeholder="••••••"
-                className="text-center font-mono tracking-widest"
-              />
-            </div>
-
-            <div className="text-muted-foreground text-[11px]">
-              <div>Médico: {doctor.name}</div>
-              <div>Colegiatura: {doctor.cmp}</div>
-            </div>
-          </div>
-
-          <DialogFooter>
-            <Button variant="ghost" onClick={closeSignModal} disabled={isSigning}>Cancelar</Button>
-            <Button variant="default" disabled={pin.length < 4 || isSigning} onClick={confirmSign}>
-              {isSigning ? 'Firmando…' : 'Firmar y Enviar'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       {/* ════ DIALOG: REPORTAR DISCREPANCIA ════ */}
       <Dialog open={discrepancyModalOpen} onOpenChange={open => !open && closeDiscrepancyModal()}>

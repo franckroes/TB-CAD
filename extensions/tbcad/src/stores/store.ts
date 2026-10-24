@@ -4,18 +4,6 @@ import { create } from 'zustand';
 // Tipos del dominio TB-CAD
 // ---------------------------------------------------------------------------
 
-/** Zona pulmonar determinante identificada por el modelo Grad-CAM */
-export interface TBCADZone {
-  name: string;
-  desc: string;
-  /** Porcentaje de contribución a la puntuación DAC (0-100) */
-  value: number;
-  /** Color hex para la superposición en viewport */
-  color: string;
-  /** Rectángulo [x, y, ancho, alto] relativo al canvas de referencia 900x980 */
-  rect: [number, number, number, number];
-}
-
 /** Informe diagnóstico editable generado o redactado manualmente */
 export interface TBCADReport {
   tec: string;  // Técnica radiológica
@@ -36,78 +24,55 @@ export type TBCADPhase = 'idle' | 'running' | 'done' | 'fail' | 'invalid';
 /** Pestañas del panel lateral */
 export type TBCADTab = 'res' | 'inf' | 'det';
 
+/** Escenario de prototipo — controla si el resultado es anormal o normal */
+export type TBCADScenario = 'abnormal' | 'normal';
+
 // ---------------------------------------------------------------------------
 // Datos de ejemplo (sustituir por llamada real al modelo ONNX)
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_REPORT: TBCADReport = {
+export const DEFAULT_REPORT_ABNORMAL: TBCADReport = {
   tec: 'Radiografía de tórax, proyección posteroanterior (PA), adquisición CR. Imagen con ajuste de contraste (CLAHE) para el análisis asistido.',
-  hall: 'Opacidad de bordes mal definidos en el campo medio-superior del pulmón derecho. Área de menor extensión en el campo superior del pulmón izquierdo. Leve aumento de la trama en el campo inferior derecho. Silueta cardiomediastínica sin alteraciones evidentes.',
-  imp: 'Puntuación DAC 87/100 (anormal). Hallazgos que sugieren compromiso pulmonar compatible con tuberculosis. Se recomienda confirmación bacteriológica y correlación clínica.',
+  hall: '',
+  imp: 'Puntuación CAD: 87/100. Resultado de tamizaje clasificado como anormal según el umbral configurado. Requiere interpretación médica y continuación del algoritmo diagnóstico correspondiente.',
 };
 
-export const DEFAULT_ZONES: TBCADZone[] = [
-  {
-    name: 'Pulmón derecho · campo medio-superior',
-    desc: 'Lado izquierdo de la imagen (marcador R)',
-    value: 58,
-    color: '#f0605d',
-    rect: [190, 305, 190, 190],
-  },
-  {
-    name: 'Pulmón izquierdo · campo superior',
-    desc: 'Lado derecho de la imagen',
-    value: 27,
-    color: '#f2a93b',
-    rect: [545, 305, 110, 110],
-  },
-  {
-    name: 'Pulmón derecho · campo inferior',
-    desc: 'Lado izquierdo de la imagen (marcador R)',
-    value: 15,
-    color: '#5b93f5',
-    rect: [225, 545, 90, 90],
-  },
-];
+export const DEFAULT_REPORT_NORMAL: TBCADReport = {
+  tec: 'Radiografía de tórax, proyección posteroanterior (PA), adquisición CR. Imagen con ajuste de contraste (CLAHE) para el análisis asistido.',
+  hall: 'Campos pulmonares sin opacidades, consolidaciones ni infiltrados sugestivos de TB activa. Silueta cardiomediastínica dentro de límites normales. Ángulos costofrénicos libres. Sin adenopatías hiliares evidentes.',
+  imp: 'Puntuación CAD: 12/100. Resultado de tamizaje clasificado como normal. No se identifican hallazgos radiológicos sugestivos de tuberculosis pulmonar activa. Se recomienda seguimiento clínico rutinario según protocolo institucional.',
+};
+
+// Mantener compatibilidad con código existente
+export const DEFAULT_REPORT = DEFAULT_REPORT_ABNORMAL;
 
 // ---------------------------------------------------------------------------
 // Interfaz del store (estado + acciones)
 // ---------------------------------------------------------------------------
 
 export interface TBCADState {
+  // --- Escenario de prototipo ---
+  scenario: TBCADScenario;
+
   // --- Estado del análisis ---
   phase: TBCADPhase;
   tab: TBCADTab;
   elapsed: number;       // Segundos transcurridos de inferencia
   dacScore: number;      // Puntuación DAC (0-100)
   dacThreshold: number;  // Umbral de clasificación (≥ → anormal)
-  zones: TBCADZone[];
 
   // --- Controles visuales de viewport ---
   heat: boolean;            // Heatmap Grad-CAM activo
-  zonesVisible: boolean;    // Superposición de zonas numeradas
-  highlightedZone: number | null;
   opacity: number;          // Opacidad del overlay (10-100)
 
   // --- Flujo del informe ---
-  draftVisible: boolean;
-  rejected: boolean;
-  manual: boolean;    // Informe redactado manualmente (sin IA)
   reviewed: boolean;  // Médico ha confirmado lectura
-  edited: boolean;    // Informe ha sido modificado
   report: TBCADReport;
 
-  // --- Codificación clínica ---
-  cieCode: string;
-  nets: boolean;   // Solicitud NETLAB
-  sigtb: boolean;  // Precargar en SIGTB
-
-  // --- Firma digital DNIe ---
-  isSigned: boolean;
-  isSigning: boolean;
-  signModalOpen: boolean;
-  pin: string;
-  signedTimestamp: string | null;
+  // --- Estado de guardado ---
+  isSaved: boolean;
+  isSaving: boolean;
+  savedTimestamp: string | null;
 
   // --- Discrepancias ---
   discrepancyModalOpen: boolean;
@@ -126,23 +91,12 @@ export interface TBCADState {
   cancelAnalysis: () => void;
   toggleHeatmap: () => void;
   setHeatmap: (val: boolean) => void;
-  toggleZones: () => void;
-  setZonesVisible: (val: boolean) => void;
-  setHighlightedZone: (idx: number | null) => void;
   setOpacity: (val: number) => void;
-  showDraft: () => void;
-  rejectDraft: () => void;
-  restoreDraft: () => void;
-  setManualReport: () => void;
+  toggleScenario: () => void;
+
   updateReportField: (field: keyof TBCADReport, value: string) => void;
-  setCieCode: (code: string) => void;
-  setNets: (val: boolean) => void;
-  setSigtb: (val: boolean) => void;
   setReviewed: (val: boolean) => void;
-  openSignModal: () => void;
-  closeSignModal: () => void;
-  setPin: (pin: string) => void;
-  confirmSign: () => Promise<void>;
+  saveEvaluation: () => Promise<void>;
   openDiscrepancyModal: () => void;
   closeDiscrepancyModal: () => void;
   setDiscrepancyType: (type: string) => void;
@@ -164,35 +118,24 @@ let runTimer: ReturnType<typeof setInterval> | null = null;
 // ---------------------------------------------------------------------------
 
 export const useTBCADStore = create<TBCADState>((set, get) => ({
+  scenario: 'abnormal',
   phase: 'idle',
   tab: 'res',
   elapsed: 0,
   dacScore: 87,
   dacThreshold: 50,
-  zones: DEFAULT_ZONES,
   heat: false,
-  zonesVisible: false,
-  highlightedZone: null,
   opacity: 72,
-  draftVisible: false,
-  rejected: false,
-  manual: false,
   reviewed: false,
-  edited: false,
-  report: { ...DEFAULT_REPORT },
-  cieCode: 'A16.2',
-  nets: true,
-  sigtb: true,
-  isSigned: false,
-  isSigning: false,
-  signModalOpen: false,
+  report: { ...DEFAULT_REPORT_ABNORMAL },
+  isSaved: false,
+  isSaving: false,
   discrepancyModalOpen: false,
   showJson: false,
-  pin: '',
   discrepancy: { type: '', txt: '', cap: true },
   activeModel: '1.3.0',
   doctor: { name: 'Dr. Carlos Mendoza Ruiz', cmp: '045678' },
-  signedTimestamp: null,
+  savedTimestamp: null,
 
   setPhase: phase => set({ phase }),
   setTab: tab => set({ tab }),
@@ -201,14 +144,23 @@ export const useTBCADStore = create<TBCADState>((set, get) => ({
   /** Inicia el temporizador de simulación de inferencia local */
   startAnalysis: () => {
     if (runTimer) clearInterval(runTimer);
+    const { scenario } = get();
     const t0 = performance.now();
-    set({ phase: 'running', elapsed: 0, tab: 'res', heat: false, zonesVisible: false, draftVisible: false });
+    set({ phase: 'running', elapsed: 0, tab: 'res', heat: false });
     runTimer = setInterval(() => {
       const elapsed = (performance.now() - t0) / 1000;
       if (elapsed >= 6.2) {
         if (runTimer) clearInterval(runTimer);
         runTimer = null;
-        set({ phase: 'done', elapsed: 6.2, tab: 'res' });
+        // Al finalizar la inferencia, fijar el score según escenario
+        const isNormal = scenario === 'normal';
+        set({
+          phase: 'done',
+          elapsed: 6.2,
+          tab: 'res',
+          dacScore: isNormal ? 12 : 87,
+          report: isNormal ? { ...DEFAULT_REPORT_NORMAL } : { ...DEFAULT_REPORT_ABNORMAL },
+        });
       } else {
         set({ elapsed });
       }
@@ -222,37 +174,44 @@ export const useTBCADStore = create<TBCADState>((set, get) => ({
 
   toggleHeatmap: () => set(s => ({ heat: !s.heat })),
   setHeatmap: val => set({ heat: val }),
-  toggleZones: () => set(s => ({ zonesVisible: !s.zonesVisible, highlightedZone: s.zonesVisible ? null : s.highlightedZone })),
-  setZonesVisible: val => set({ zonesVisible: val, highlightedZone: val ? get().highlightedZone : null }),
-  setHighlightedZone: idx => set(s => ({ highlightedZone: s.highlightedZone === idx ? null : idx, zonesVisible: true })),
   setOpacity: opacity => set({ opacity }),
 
-  showDraft: () => set({ draftVisible: true }),
-  rejectDraft: () => set({ rejected: true, draftVisible: false, reviewed: false }),
-  restoreDraft: () => set({ rejected: false, manual: false, draftVisible: true, report: { ...DEFAULT_REPORT }, edited: false }),
-  setManualReport: () => set({ rejected: false, manual: true, draftVisible: true, report: { tec: DEFAULT_REPORT.tec, hall: '', imp: '' }, edited: true }),
+  /**
+   * [PROTOTIPO] Alterna entre escenario anormal (TB detectada) y normal (sin TB).
+   * Resetea el estado de análisis para poder re-ejecutar el flujo correspondiente.
+   */
+  toggleScenario: () => {
+    const { scenario } = get();
+    const next: TBCADScenario = scenario === 'abnormal' ? 'normal' : 'abnormal';
+    if (runTimer) { clearInterval(runTimer); runTimer = null; }
+    set({
+      scenario: next,
+      phase: 'idle',
+      tab: 'res',
+      elapsed: 0,
+      heat: false,
+      dacScore: next === 'normal' ? 12 : 87,
+      report: next === 'normal' ? { ...DEFAULT_REPORT_NORMAL } : { ...DEFAULT_REPORT_ABNORMAL },
+      reviewed: false,
+      isSaved: false,
+      isSaving: false,
+      savedTimestamp: null,
+      discrepancyModalOpen: false,
+      showJson: false,
+    });
+  },
 
-  updateReportField: (field, value) => set(s => ({ report: { ...s.report, [field]: value }, edited: true })),
+  updateReportField: (field, value) => set(s => ({ report: { ...s.report, [field]: value } })),
 
-  setCieCode: cieCode => set({ cieCode }),
-  setNets: nets => set({ nets }),
-  setSigtb: sigtb => set({ sigtb }),
   setReviewed: reviewed => set({ reviewed }),
 
-  openSignModal: () => set({ signModalOpen: true }),
-  closeSignModal: () => set({ signModalOpen: false, pin: '' }),
-  setPin: pin => set({ pin: pin.replace(/\D/g, '') }),
-
-  /** Simula la firma con DNIe — reemplazar por integración PKCS#11 real */
-  confirmSign: async () => {
-    set({ isSigning: true });
-    await new Promise(r => setTimeout(r, 1200));
+  saveEvaluation: async () => {
+    set({ isSaving: true });
+    await new Promise(r => setTimeout(r, 800));
     set({
-      isSigning: false,
-      signModalOpen: false,
-      isSigned: true,
-      tab: 'inf',
-      signedTimestamp: new Date().toLocaleString('es-PE'),
+      isSaving: false,
+      isSaved: true,
+      savedTimestamp: new Date().toLocaleString('es-PE'),
     });
   },
 
@@ -268,26 +227,19 @@ export const useTBCADStore = create<TBCADState>((set, get) => ({
   resetState: () => {
     if (runTimer) { clearInterval(runTimer); runTimer = null; }
     set({
+      scenario: 'abnormal',
       phase: 'idle',
       tab: 'res',
       elapsed: 0,
       heat: false,
-      zonesVisible: false,
-      highlightedZone: null,
       opacity: 72,
-      draftVisible: false,
-      rejected: false,
-      manual: false,
       reviewed: false,
-      edited: false,
-      report: { ...DEFAULT_REPORT },
-      isSigned: false,
-      isSigning: false,
-      signModalOpen: false,
+      report: { ...DEFAULT_REPORT_ABNORMAL },
+      isSaved: false,
+      isSaving: false,
       discrepancyModalOpen: false,
       showJson: false,
-      pin: '',
-      signedTimestamp: null,
+      savedTimestamp: null,
     });
   },
 }));
