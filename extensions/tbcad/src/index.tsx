@@ -50,42 +50,18 @@ const getCommandsModule = ({ servicesManager, commandsManager, extensionManager 
     actions: {
       runTBCADInference: () => useTBCADStore.getState().startAnalysis(),
       toggleTBCADHeatmap: () => useTBCADStore.getState().toggleHeatmap(),
-      toggleTBCADZones: () => useTBCADStore.getState().toggleZones(),
-      showTBCADReport: () => {
-        useTBCADStore.getState().setTab('inf');
-        useTBCADStore.getState().showDraft();
-      },
-      openTBCADSignModal: () => useTBCADStore.getState().openSignModal(),
       resetTBCAD: () => useTBCADStore.getState().resetState(),
     },
     definitions: {
       runTBCADInference: {
-        commandFn: ({ servicesManager }) => useTBCADStore.getState().startAnalysis(),
+        commandFn: () => useTBCADStore.getState().startAnalysis(),
         storeContexts: [],
         description: 'Ejecutar análisis asistido de tuberculosis (TB-CAD)',
       },
       toggleTBCADHeatmap: {
         commandFn: () => useTBCADStore.getState().toggleHeatmap(),
         storeContexts: [],
-        description: 'Alternar mapa de calor Grad-CAM',
-      },
-      toggleTBCADZones: {
-        commandFn: () => useTBCADStore.getState().toggleZones(),
-        storeContexts: [],
-        description: 'Alternar superposición de zonas determinantes',
-      },
-      showTBCADReport: {
-        commandFn: () => {
-          useTBCADStore.getState().setTab('inf');
-          useTBCADStore.getState().showDraft();
-        },
-        storeContexts: [],
-        description: 'Abrir el borrador de informe diagnóstico',
-      },
-      openTBCADSignModal: {
-        commandFn: () => useTBCADStore.getState().openSignModal(),
-        storeContexts: [],
-        description: 'Abrir el modal de firma digital con DNIe',
+        description: 'Alternar mapa de calor CAM',
       },
       resetTBCAD: {
         commandFn: () => useTBCADStore.getState().resetState(),

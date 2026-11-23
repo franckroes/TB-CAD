@@ -1,4 +1,11 @@
 import { create } from 'zustand';
+import {
+  formatOrtError,
+  runTBCADAnalysis,
+  TBCADAnalysisError,
+  TBCAD_INPUT_SIZE,
+  TBCAD_THRESHOLD_SCORE,
+} from '../inference/mobilenetTbcad';
 
 // ---------------------------------------------------------------------------
 // Tipos del dominio TB-CAD
@@ -22,51 +29,62 @@ export interface TBCADDiscrepancy {
 export type TBCADPhase = 'idle' | 'running' | 'done' | 'fail' | 'invalid';
 
 /** Pestañas del panel lateral */
-export type TBCADTab = 'res' | 'inf' | 'det';
-
-/** Escenario de prototipo — controla si el resultado es anormal o normal */
-export type TBCADScenario = 'abnormal' | 'normal';
+export type TBCADTab = 'res' | 'det';
 
 // ---------------------------------------------------------------------------
-// Datos de ejemplo (sustituir por llamada real al modelo ONNX)
+// Generador de borrador de informe según resultado real del modelo
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_REPORT_ABNORMAL: TBCADReport = {
-  tec: 'Radiografía de tórax, proyección posteroanterior (PA), adquisición CR. Imagen con ajuste de contraste (CLAHE) para el análisis asistido.',
-  hall: '',
-  imp: 'Puntuación CAD: 87/100. Resultado de tamizaje clasificado como anormal según el umbral configurado. Requiere interpretación médica y continuación del algoritmo diagnóstico correspondiente.',
-};
+export function buildTBCADReport(
+  dacScore: number,
+  isAbnormal: boolean,
+  modality?: string,
+  viewPosition?: string
+): TBCADReport {
+  const proj = viewPosition ? `, proyección ${viewPosition}` : '';
+  const mod = modality || 'CR/DX';
+  const tec = `Radiografía de tórax${proj}, adquisición ${mod}. Escala de grises normalizada [0, 1] y redimensionada a 224×224 px para inferencia local TB-CAD (sin filtros de contraste).`;
 
-export const DEFAULT_REPORT_NORMAL: TBCADReport = {
-  tec: 'Radiografía de tórax, proyección posteroanterior (PA), adquisición CR. Imagen con ajuste de contraste (CLAHE) para el análisis asistido.',
-  hall: 'Campos pulmonares sin opacidades, consolidaciones ni infiltrados sugestivos de TB activa. Silueta cardiomediastínica dentro de límites normales. Ángulos costofrénicos libres. Sin adenopatías hiliares evidentes.',
-  imp: 'Puntuación CAD: 12/100. Resultado de tamizaje clasificado como normal. No se identifican hallazgos radiológicos sugestivos de tuberculosis pulmonar activa. Se recomienda seguimiento clínico rutinario según protocolo institucional.',
-};
+  if (isAbnormal) {
+    return {
+      tec,
+      hall: '',
+      imp: `Puntuación CAD: ${dacScore}/100 (umbral clínico ≥ ${TBCAD_THRESHOLD_SCORE}). Resultado de tamizaje clasificado como anormal según el punto de corte calibrado (τ* = 0.67). Requiere interpretación médica y continuación del algoritmo diagnóstico correspondiente.`,
+    };
+  }
 
-// Mantener compatibilidad con código existente
-export const DEFAULT_REPORT = DEFAULT_REPORT_ABNORMAL;
+  return {
+    tec,
+    hall: 'Campos pulmonares sin opacidades, consolidaciones ni infiltrados sugestivos de TB activa. Silueta cardiomediastínica dentro de límites normales. Ángulos costofrénicos libres. Sin adenopatías hiliares evidentes.',
+    imp: `Puntuación CAD: ${dacScore}/100 (umbral clínico ≥ ${TBCAD_THRESHOLD_SCORE}). Resultado de tamizaje clasificado como normal. No se identifican patrones radiológicos sugestivos de tuberculosis pulmonar activa. Se recomienda seguimiento clínico rutinario según protocolo institucional.`,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Interfaz del store (estado + acciones)
 // ---------------------------------------------------------------------------
 
 export interface TBCADState {
-  // --- Escenario de prototipo ---
-  scenario: TBCADScenario;
-
   // --- Estado del análisis ---
   phase: TBCADPhase;
   tab: TBCADTab;
-  elapsed: number;       // Segundos transcurridos de inferencia
-  dacScore: number;      // Puntuación DAC (0-100)
-  dacThreshold: number;  // Umbral de clasificación (≥ → anormal)
+  elapsed: number;             // Segundos transcurridos de inferencia
+  inferenceStep: number;       // Paso actual (0..3)
+  dacScore: number;            // Puntuación DAC (0-100)
+  rawProbability: number | null; // Probabilidad sigmoid cruda [0, 1]
+  dacThreshold: number;        // Umbral clínico calibrado (67 ↔ τ* = 0.67)
+  errorMessage: string | null;
+  analyzedImageId: string | null;
 
-  // --- Controles visuales de viewport ---
-  heat: boolean;            // Heatmap Grad-CAM activo
-  opacity: number;          // Opacidad del overlay (10-100)
+  // --- Mapa de calor CAM real ---
+  camMap: Float32Array | null;
+  camWidth: number;
+  camHeight: number;
+  heat: boolean;               // Heatmap CAM activo
+  opacity: number;             // Opacidad del overlay (10-100)
 
   // --- Flujo del informe ---
-  reviewed: boolean;  // Médico ha confirmado lectura
+  reviewed: boolean;           // Médico ha confirmado lectura
   report: TBCADReport;
 
   // --- Estado de guardado ---
@@ -86,13 +104,11 @@ export interface TBCADState {
   // --- Acciones ---
   setPhase: (phase: TBCADPhase) => void;
   setTab: (tab: TBCADTab) => void;
-  setElapsed: (elapsed: number) => void;
-  startAnalysis: () => void;
+  startAnalysis: () => Promise<void>;
   cancelAnalysis: () => void;
   toggleHeatmap: () => void;
   setHeatmap: (val: boolean) => void;
   setOpacity: (val: number) => void;
-  toggleScenario: () => void;
 
   updateReportField: (field: keyof TBCADReport, value: string) => void;
   setReviewed: (val: boolean) => void;
@@ -108,98 +124,162 @@ export interface TBCADState {
 }
 
 // ---------------------------------------------------------------------------
-// Timer interno para simular la inferencia (reemplazar por llamada ONNX real)
+// Control de ejecución concurrente y cancelación
 // ---------------------------------------------------------------------------
 
-let runTimer: ReturnType<typeof setInterval> | null = null;
+let activeController: AbortController | null = null;
+let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopActiveExecution(): void {
+  if (activeController) {
+    activeController.abort();
+    activeController = null;
+  }
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Store Zustand — accesible como hook React o con .getState() fuera de React
 // ---------------------------------------------------------------------------
 
-export const useTBCADStore = create<TBCADState>((set, get) => ({
-  scenario: 'abnormal',
+export const useTBCADStore = create<TBCADState>((set) => ({
   phase: 'idle',
   tab: 'res',
   elapsed: 0,
-  dacScore: 87,
-  dacThreshold: 50,
+  inferenceStep: 0,
+  dacScore: 0,
+  rawProbability: null,
+  dacThreshold: TBCAD_THRESHOLD_SCORE,
+  errorMessage: null,
+  analyzedImageId: null,
+
+  camMap: null,
+  camWidth: TBCAD_INPUT_SIZE,
+  camHeight: TBCAD_INPUT_SIZE,
   heat: false,
   opacity: 72,
+
   reviewed: false,
-  report: { ...DEFAULT_REPORT_ABNORMAL },
+  report: buildTBCADReport(0, false),
   isSaved: false,
   isSaving: false,
-  discrepancyModalOpen: false,
-  showJson: false,
-  discrepancy: { type: '', txt: '', cap: true },
-  activeModel: '1.3.0',
-  doctor: { name: 'Dr. Carlos Mendoza Ruiz', cmp: '045678' },
   savedTimestamp: null,
+
+  discrepancyModalOpen: false,
+  discrepancy: { type: '', txt: '', cap: true },
+  showJson: false,
+  activeModel: 'MobileNetV2-w5',
+  doctor: { name: 'Dr. Carlos Mendoza Ruiz', cmp: '045678' },
 
   setPhase: phase => set({ phase }),
   setTab: tab => set({ tab }),
-  setElapsed: elapsed => set({ elapsed }),
 
-  /** Inicia el temporizador de simulación de inferencia local */
-  startAnalysis: () => {
-    if (runTimer) clearInterval(runTimer);
-    const { scenario } = get();
+  /** Ejecuta la inferencia real MobileNetV2 ONNX en el navegador */
+  startAnalysis: async () => {
+    stopActiveExecution();
+
+    const controller = new AbortController();
+    activeController = controller;
     const t0 = performance.now();
-    set({ phase: 'running', elapsed: 0, tab: 'res', heat: false });
-    runTimer = setInterval(() => {
-      const elapsed = (performance.now() - t0) / 1000;
-      if (elapsed >= 6.2) {
-        if (runTimer) clearInterval(runTimer);
-        runTimer = null;
-        // Al finalizar la inferencia, fijar el score según escenario
-        const isNormal = scenario === 'normal';
-        set({
-          phase: 'done',
-          elapsed: 6.2,
-          tab: 'res',
-          dacScore: isNormal ? 12 : 87,
-          report: isNormal ? { ...DEFAULT_REPORT_NORMAL } : { ...DEFAULT_REPORT_ABNORMAL },
-        });
-      } else {
-        set({ elapsed });
-      }
-    }, 100);
-  },
 
-  cancelAnalysis: () => {
-    if (runTimer) { clearInterval(runTimer); runTimer = null; }
-    set({ phase: 'idle', elapsed: 0 });
-  },
-
-  toggleHeatmap: () => set(s => ({ heat: !s.heat })),
-  setHeatmap: val => set({ heat: val }),
-  setOpacity: opacity => set({ opacity }),
-
-  /**
-   * [PROTOTIPO] Alterna entre escenario anormal (TB detectada) y normal (sin TB).
-   * Resetea el estado de análisis para poder re-ejecutar el flujo correspondiente.
-   */
-  toggleScenario: () => {
-    const { scenario } = get();
-    const next: TBCADScenario = scenario === 'abnormal' ? 'normal' : 'abnormal';
-    if (runTimer) { clearInterval(runTimer); runTimer = null; }
     set({
-      scenario: next,
-      phase: 'idle',
+      phase: 'running',
       tab: 'res',
       elapsed: 0,
+      inferenceStep: 0,
+      errorMessage: null,
       heat: false,
-      dacScore: next === 'normal' ? 12 : 87,
-      report: next === 'normal' ? { ...DEFAULT_REPORT_NORMAL } : { ...DEFAULT_REPORT_ABNORMAL },
+      camMap: null,
+      rawProbability: null,
       reviewed: false,
       isSaved: false,
       isSaving: false,
       savedTimestamp: null,
-      discrepancyModalOpen: false,
       showJson: false,
     });
+
+    elapsedTimer = setInterval(() => {
+      if (activeController === controller) {
+        set({ elapsed: (performance.now() - t0) / 1000 });
+      }
+    }, 100);
+
+    try {
+      const result = await runTBCADAnalysis({
+        signal: controller.signal,
+        onStep: step => {
+          if (activeController === controller) {
+            set({ inferenceStep: step });
+          }
+        },
+      });
+
+      if (activeController !== controller || controller.signal.aborted) {
+        return;
+      }
+
+      if (elapsedTimer) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+      activeController = null;
+
+      set({
+        phase: 'done',
+        tab: 'res',
+        elapsed: result.elapsedSec,
+        inferenceStep: 3,
+        dacScore: result.dacScore,
+        rawProbability: result.prob,
+        camMap: result.cam,
+        camWidth: result.camWidth,
+        camHeight: result.camHeight,
+        analyzedImageId: result.imageId,
+        heat: result.isAbnormal,
+        report: buildTBCADReport(
+          result.dacScore,
+          result.isAbnormal,
+          result.modality,
+          result.viewPosition
+        ),
+      });
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+
+      if (elapsedTimer) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+      if (activeController === controller) {
+        activeController = null;
+      }
+
+      const kind = err instanceof TBCADAnalysisError ? err.kind : 'fail';
+      const message = formatOrtError(err);
+      console.error('[TB-CAD]', err);
+
+      set({
+        phase: kind,
+        errorMessage: message,
+        heat: false,
+        camMap: null,
+      });
+    }
   },
+
+  cancelAnalysis: () => {
+    stopActiveExecution();
+    set({ phase: 'idle', elapsed: 0, inferenceStep: 0, errorMessage: null });
+  },
+
+  toggleHeatmap: () => set(s => ({ heat: s.camMap ? !s.heat : false })),
+  setHeatmap: val => set(s => ({ heat: s.camMap ? val : false })),
+  setOpacity: opacity => set({ opacity }),
 
   updateReportField: (field, value) => set(s => ({ report: { ...s.report, [field]: value } })),
 
@@ -207,7 +287,7 @@ export const useTBCADStore = create<TBCADState>((set, get) => ({
 
   saveEvaluation: async () => {
     set({ isSaving: true });
-    await new Promise(r => setTimeout(r, 800));
+    await new Promise(r => setTimeout(r, 400));
     set({
       isSaving: false,
       isSaved: true,
@@ -225,16 +305,23 @@ export const useTBCADStore = create<TBCADState>((set, get) => ({
   toggleShowJson: () => set(s => ({ showJson: !s.showJson })),
 
   resetState: () => {
-    if (runTimer) { clearInterval(runTimer); runTimer = null; }
+    stopActiveExecution();
     set({
-      scenario: 'abnormal',
       phase: 'idle',
       tab: 'res',
       elapsed: 0,
+      inferenceStep: 0,
+      dacScore: 0,
+      rawProbability: null,
+      errorMessage: null,
+      analyzedImageId: null,
+      camMap: null,
+      camWidth: TBCAD_INPUT_SIZE,
+      camHeight: TBCAD_INPUT_SIZE,
       heat: false,
       opacity: 72,
       reviewed: false,
-      report: { ...DEFAULT_REPORT_ABNORMAL },
+      report: buildTBCADReport(0, false),
       isSaved: false,
       isSaving: false,
       discrepancyModalOpen: false,
